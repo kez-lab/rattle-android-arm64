@@ -1,0 +1,101 @@
+-- Rattle 64-bit Word IR & exact modular semantics for AArch64 lowering.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond
+
+abbrev pub W64 : ℕ
+W64 = 2 ^ 64
+
+abbrev pub wrap64 : ℕ → ℕ
+wrap64 n = n % W64
+
+abbrev pub add64 : ℕ → ℕ → ℕ
+add64 a b = (a % W64 + b % W64) % W64
+
+abbrev pub sub64 : ℕ → ℕ → ℕ
+sub64 a b = (a % W64 + W64 - b % W64) % W64
+
+abbrev pub mul64 : ℕ → ℕ → ℕ
+mul64 a b = ((a % W64) * (b % W64)) % W64
+
+-- Matches ARMv8-A `UDIV Xd, Xn, Xm` (division by zero yields 0 in AArch64).
+abbrev pub udiv64 : ℕ → ℕ → ℕ
+udiv64 a b = cond (eqb (b % W64) 0) 0 ((a % W64) / (b % W64))
+
+-- Matches ARMv8-A `UDIV Xtmp, Xn, Xm` followed by `MSUB Xd, Xtmp, Xm, Xn`.
+abbrev pub urem64 : ℕ → ℕ → ℕ
+urem64 a b = sub64 (a % W64) (mul64 (udiv64 a b) (b % W64))
+
+abbrev pub and64 : ℕ → ℕ → ℕ
+and64 a b = bit_and (a % W64) (b % W64)
+
+abbrev pub or64 : ℕ → ℕ → ℕ
+or64 a b = bit_or (a % W64) (b % W64)
+
+abbrev pub xor64 : ℕ → ℕ → ℕ
+xor64 a b = bit_xor (a % W64) (b % W64)
+
+abbrev pub shl64 : ℕ → ℕ → ℕ
+shl64 a b = ((a % W64) * 2 ^ ((b % W64) % 64)) % W64
+
+abbrev pub shr64 : ℕ → ℕ → ℕ
+shr64 a b = (a % W64) / 2 ^ ((b % W64) % 64)
+
+abbrev pub eq64 : ℕ → ℕ → ℕ
+eq64 a b = cond (eqb (a % W64) (b % W64)) 1 0
+
+abbrev pub lt64 : ℕ → ℕ → ℕ
+lt64 a b = cond (ltb (a % W64) (b % W64)) 1 0
+
+abbrev pub le64 : ℕ → ℕ → ℕ
+le64 a b = cond (leb (a % W64) (b % W64)) 1 0
+
+pub data BinOp : Type 0 where
+  Add Sub Mul Udiv Urem : BinOp
+  BitAnd BitOr BitXor Shl Shr : BinOp
+  CmpEq CmpLt CmpLe : BinOp
+
+abbrev pub eval_bin : BinOp → ℕ → ℕ → ℕ
+eval_bin Add a b = add64 a b
+eval_bin Sub a b = sub64 a b
+eval_bin Mul a b = mul64 a b
+eval_bin Udiv a b = udiv64 a b
+eval_bin Urem a b = urem64 a b
+eval_bin BitAnd a b = and64 a b
+eval_bin BitOr a b = or64 a b
+eval_bin BitXor a b = xor64 a b
+eval_bin Shl a b = shl64 a b
+eval_bin Shr a b = shr64 a b
+eval_bin CmpEq a b = eq64 a b
+eval_bin CmpLt a b = lt64 a b
+eval_bin CmpLe a b = le64 a b
+
+pub data ArgIx : Type 0 where
+  A0 A1 A2 A3 : ArgIx
+
+pub record Env : Type 0 where
+  pub a0 : ℕ
+  pub a1 : ℕ
+  pub a2 : ℕ
+  pub a3 : ℕ
+
+abbrev pub read_arg : Env → ArgIx → ℕ
+read_arg env A0 = env.a0 % W64
+read_arg env A1 = env.a1 % W64
+read_arg env A2 = env.a2 % W64
+read_arg env A3 = env.a3 % W64
+
+pub data Word : Type 0 where
+  Const64 : ℕ → Word
+  Arg : ArgIx → Word
+  Bin : BinOp → Word → Word → Word
+  Select : Word → Word → Word → Word
+
+unfoldable pub eval_word : Env → Word → ℕ
+eval_word _ (Const64 n) = n % W64
+eval_word env (Arg ix) = read_arg env ix
+eval_word env (Bin op lhs rhs) = eval_bin op (eval_word env lhs) (eval_word env rhs)
+eval_word env (Select test if_nz if_z) =
+    cond (eqb (eval_word env test % W64) 0) (eval_word env if_z) (eval_word env if_nz)

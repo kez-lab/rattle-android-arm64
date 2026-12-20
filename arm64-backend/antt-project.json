@@ -1,0 +1,10 @@
+{
+  "name": "RattleArm64",
+  "mounts": {
+    "native": "../rattle-upstream/antt/lib/native",
+    "std": "../rattle-upstream/antt/lib"
+  },
+  "native-extensions": [
+    "nat"
+  ]
+}

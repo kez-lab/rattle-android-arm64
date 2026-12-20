@@ -1,0 +1,9 @@
+Rattle Android ARM64 Verified Machine-Code PoC
+Copyright 2026 Kez (kez-lab)
+
+Licensed under the Apache License, Version 2.0.
+
+This project builds against and invokes the `AnTT` proof assistant and standard library
+from Anthropic's Rattle project (https://github.com/anthropics/rattle, Copyright 2026 Anthropic PBC,
+licensed under the Apache License, Version 2.0), fetched via `tools/bootstrap_antt.sh` into
+an untracked `rattle-upstream/` checkout.

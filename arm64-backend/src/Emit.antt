@@ -1,0 +1,17 @@
+-- Emits exact little-endian AArch64 machine code byte lists via `antt nf`.
+
+from Prim.Native.Nat use ℕ
+from RattleArm64.Arm64Codegen use compile_jni_entry
+from RattleArm64.Arm64Isa use encode_bytes
+from RattleArm64.GeneratedPrograms use
+    clamp_fee_word, ring_slot_offset_word, splitmix64_tag_word
+from std.List use List
+
+abbrev pub clamp_fee_arm64_bytes : List ℕ
+clamp_fee_arm64_bytes = encode_bytes (compile_jni_entry clamp_fee_word)
+
+abbrev pub ring_slot_offset_arm64_bytes : List ℕ
+ring_slot_offset_arm64_bytes = encode_bytes (compile_jni_entry ring_slot_offset_word)
+
+abbrev pub splitmix64_tag_arm64_bytes : List ℕ
+splitmix64_tag_arm64_bytes = encode_bytes (compile_jni_entry splitmix64_tag_word)

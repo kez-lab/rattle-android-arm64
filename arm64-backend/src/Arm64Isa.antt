@@ -1,0 +1,216 @@
+-- Formal ARMv8-A (AArch64) user-space register/stack machine model and exact 32-bit encoder.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleArm64.Words use
+    W64, add64, and64, mul64, or64, shl64, shr64, sub64, udiv64, xor64
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+pub data Reg : Type 0 where
+  X0 X1 X2 X3 X4 X5 : Reg
+  X9 X10 X11 X12 X13 X14 X15 : Reg
+  X19 X20 X29 X30 XZR : Reg
+
+-- Exact 5-bit ARMv8-A hardware register encoding.
+abbrev pub reg_id : Reg → ℕ
+reg_id X0 = 0
+reg_id X1 = 1
+reg_id X2 = 2
+reg_id X3 = 3
+reg_id X4 = 4
+reg_id X5 = 5
+reg_id X9 = 9
+reg_id X10 = 10
+reg_id X11 = 11
+reg_id X12 = 12
+reg_id X13 = 13
+reg_id X14 = 14
+reg_id X15 = 15
+reg_id X19 = 19
+reg_id X20 = 20
+reg_id X29 = 29
+reg_id X30 = 30
+reg_id XZR = 31
+
+pub data HwShift : Type 0 where
+  Hw0 Hw1 Hw2 Hw3 : HwShift
+
+abbrev pub hw_code : HwShift → ℕ
+hw_code Hw0 = 0
+hw_code Hw1 = 1
+hw_code Hw2 = 2
+hw_code Hw3 = 3
+
+pub data CondCode : Type 0 where
+  CondEq CondNe CondLo CondLs : CondCode
+
+-- Condition code in `CSEL` bits [15:12].
+abbrev pub cond_bits : CondCode → ℕ
+cond_bits CondEq = 0
+cond_bits CondNe = 1
+cond_bits CondLo = 3
+cond_bits CondLs = 9
+
+-- Inverted condition code in `CSET` (`CSINC Xd, XZR, XZR, invert(cond)`) bits [15:12].
+abbrev pub cset_inv_bits : CondCode → ℕ
+cset_inv_bits CondEq = 1
+cset_inv_bits CondNe = 0
+cset_inv_bits CondLo = 2
+cset_inv_bits CondLs = 8
+
+pub data Instr : Type 0 where
+  Movz : Reg → ℕ → HwShift → Instr
+  Movk : Reg → ℕ → HwShift → Instr
+  MovReg : Reg → Reg → Instr
+  AddReg : Reg → Reg → Reg → Instr
+  SubReg : Reg → Reg → Reg → Instr
+  MulReg : Reg → Reg → Reg → Instr
+  MsubReg : Reg → Reg → Reg → Reg → Instr
+  UdivReg : Reg → Reg → Reg → Instr
+  AndReg : Reg → Reg → Reg → Instr
+  OrrReg : Reg → Reg → Reg → Instr
+  EorReg : Reg → Reg → Reg → Instr
+  LslReg : Reg → Reg → Reg → Instr
+  LsrReg : Reg → Reg → Reg → Instr
+  CmpReg : Reg → Reg → Instr
+  CSet : Reg → CondCode → Instr
+  CSel : Reg → Reg → Reg → CondCode → Instr
+  SubSp : ℕ → Instr
+  AddSp : ℕ → Instr
+  StrSp : Reg → ℕ → Instr
+  LdrSp : Reg → ℕ → Instr
+  Ret : Instr
+
+-- Exact 32-bit ARMv8-A instruction words (cross-verified with NDK `llvm-objdump -d`).
+abbrev pub encode_instr : Instr → ℕ
+encode_instr (Movz rd imm16 hw) =
+    0xD2800000 + hw_code hw * 0x200000 + (imm16 % 65536) * 32 + reg_id rd
+encode_instr (Movk rd imm16 hw) =
+    0xF2800000 + hw_code hw * 0x200000 + (imm16 % 65536) * 32 + reg_id rd
+encode_instr (MovReg rd rm) =
+    0xAA0003E0 + reg_id rm * 0x10000 + reg_id rd
+encode_instr (AddReg rd rn rm) =
+    0x8B000000 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (SubReg rd rn rm) =
+    0xCB000000 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (MulReg rd rn rm) =
+    0x9B007C00 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (MsubReg rd rn rm ra) =
+    0x9B008000 + reg_id rm * 0x10000 + reg_id ra * 1024 + reg_id rn * 32 + reg_id rd
+encode_instr (UdivReg rd rn rm) =
+    0x9AC00800 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (AndReg rd rn rm) =
+    0x8A000000 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (OrrReg rd rn rm) =
+    0xAA000000 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (EorReg rd rn rm) =
+    0xCA000000 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (LslReg rd rn rm) =
+    0x9AC02000 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (LsrReg rd rn rm) =
+    0x9AC02400 + reg_id rm * 0x10000 + reg_id rn * 32 + reg_id rd
+encode_instr (CmpReg rn rm) =
+    0xEB00001F + reg_id rm * 0x10000 + reg_id rn * 32
+encode_instr (CSet rd cc) =
+    0x9A9F07E0 + cset_inv_bits cc * 0x1000 + reg_id rd
+encode_instr (CSel rd rn rm cc) =
+    0x9A800000 + reg_id rm * 0x10000 + cond_bits cc * 0x1000 + reg_id rn * 32 + reg_id rd
+encode_instr (SubSp imm12) =
+    0xD10003FF + (imm12 % 4096) * 1024
+encode_instr (AddSp imm12) =
+    0x910003FF + (imm12 % 4096) * 1024
+encode_instr (StrSp rt slot) =
+    0xF90003E0 + (slot % 4096) * 1024 + reg_id rt
+encode_instr (LdrSp rt slot) =
+    0xF94003E0 + (slot % 4096) * 1024 + reg_id rt
+encode_instr Ret = 0xD65F03C0
+
+abbrev pub u32_le_bytes : ℕ → List ℕ
+u32_le_bytes w =
+    (w % 256)
+    ∷ ((w / 256) % 256)
+    ∷ ((w / 65536) % 256)
+    ∷ ((w / 16777216) % 256)
+    ∷ []
+
+unfoldable pub encode_bytes : List Instr → List ℕ
+encode_bytes [] = []
+encode_bytes (i ∷ rest) = u32_le_bytes (encode_instr i) ++ encode_bytes rest
+
+-- ---- Operational Machine State
+
+pub record Core : Type 0 where
+  pub regs : ℕ → ℕ
+  pub sp : ℕ
+  pub cmp_lhs : ℕ
+  pub cmp_rhs : ℕ
+  pub mem64 : ℕ → ℕ
+  pub halted : Bool
+
+abbrev pub read_reg : Reg → Core → ℕ
+read_reg r s = cond (eqb (reg_id r) 31) 0 (s.regs (reg_id r) % W64)
+
+abbrev pub write_reg : Reg → ℕ → Core → Core
+write_reg r val s =
+    cond (eqb (reg_id r) 31) s
+      (record s { regs = λ i. cond (eqb i (reg_id r)) (val % W64) (s.regs i) })
+
+abbrev pub movz_val : HwShift → ℕ → ℕ
+movz_val Hw0 imm16 = imm16 % 65536
+movz_val Hw1 imm16 = (imm16 % 65536) * 65536
+movz_val Hw2 imm16 = (imm16 % 65536) * 4294967296
+movz_val Hw3 imm16 = (imm16 % 65536) * 281474976710656
+
+abbrev pub movk_val : ℕ → HwShift → ℕ → ℕ
+movk_val old Hw0 imm16 = ((old % W64) / 65536) * 65536 + (imm16 % 65536)
+movk_val old Hw1 imm16 =
+    (old % 65536) + 65536 * (imm16 % 65536) + 4294967296 * ((old % W64) / 4294967296)
+movk_val old Hw2 imm16 =
+    (old % 4294967296)
+    + 4294967296 * (imm16 % 65536)
+    + 281474976710656 * ((old % W64) / 281474976710656)
+movk_val old Hw3 imm16 = (old % 281474976710656) + 281474976710656 * (imm16 % 65536)
+
+abbrev pub eval_cond : CondCode → Core → Bool
+eval_cond CondEq s = eqb (s.cmp_lhs % W64) (s.cmp_rhs % W64)
+eval_cond CondNe s = cond (eqb (s.cmp_lhs % W64) (s.cmp_rhs % W64)) false true
+eval_cond CondLo s = ltb (s.cmp_lhs % W64) (s.cmp_rhs % W64)
+eval_cond CondLs s = leb (s.cmp_lhs % W64) (s.cmp_rhs % W64)
+
+abbrev pub store_sp : ℕ → ℕ → Core → Core
+store_sp slot val s = record s {
+  mem64 = λ addr. cond (eqb addr (s.sp + 8 * slot)) (val % W64) (s.mem64 addr);
+}
+
+abbrev pub load_sp : ℕ → Core → ℕ
+load_sp slot s = s.mem64 (s.sp + 8 * slot) % W64
+
+abbrev pub exec_instr : Instr → Core → Core
+exec_instr (Movz rd imm16 hw) s = write_reg rd (movz_val hw imm16) s
+exec_instr (Movk rd imm16 hw) s = write_reg rd (movk_val (read_reg rd s) hw imm16) s
+exec_instr (MovReg rd rm) s = write_reg rd (read_reg rm s) s
+exec_instr (AddReg rd rn rm) s = write_reg rd (add64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (SubReg rd rn rm) s = write_reg rd (sub64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (MulReg rd rn rm) s = write_reg rd (mul64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (MsubReg rd rn rm ra) s =
+    write_reg rd (sub64 (read_reg ra s) (mul64 (read_reg rn s) (read_reg rm s))) s
+exec_instr (UdivReg rd rn rm) s = write_reg rd (udiv64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (AndReg rd rn rm) s = write_reg rd (and64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (OrrReg rd rn rm) s = write_reg rd (or64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (EorReg rd rn rm) s = write_reg rd (xor64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (LslReg rd rn rm) s = write_reg rd (shl64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (LsrReg rd rn rm) s = write_reg rd (shr64 (read_reg rn s) (read_reg rm s)) s
+exec_instr (CmpReg rn rm) s = record s { cmp_lhs = read_reg rn s; cmp_rhs = read_reg rm s }
+exec_instr (CSet rd cc) s = write_reg rd (cond (eval_cond cc s) 1 0) s
+exec_instr (CSel rd rn rm cc) s =
+    write_reg rd (cond (eval_cond cc s) (read_reg rn s) (read_reg rm s)) s
+exec_instr (SubSp imm12) s = record s { sp = s.sp - imm12 }
+exec_instr (AddSp imm12) s = record s { sp = s.sp + imm12 }
+exec_instr (StrSp rt slot) s = store_sp slot (read_reg rt s) s
+exec_instr (LdrSp rt slot) s = write_reg rt (load_sp slot s) s
+exec_instr Ret s = record s { halted = true }
+
+unfoldable pub run_code : List Instr → Core → Core
+run_code [] s = s
+run_code (i ∷ rest) s = run_code rest (exec_instr i s)

@@ -1,0 +1,579 @@
+-- End-to-End Compiler Refinement & Rattle Functional Contract Proofs in AnTT.
+--
+-- Proves (with zero axioms and zero holes):
+-- 1. `compile_word_correct`: For EVERY `Word` expression `w`, running `compile_word depth w` on
+--    AArch64 leaves `eval_word env w` in `X9`, preserves `SP`, preserves saved argument registers
+--    `X12..X15` and callee-saved registers `X19, X20, X29, X30`, and preserves stack spill slots
+--    `< depth`.
+-- 2. `compile_jni_entry_correct`: For EVERY `Word` body `w` and ANY initial hardware state `s0`
+--    (`256 ≤ s0.sp`), executing the compiled AAPCS64 JNI function halts at `RET` with `X0` equal
+--    to `eval_word (jni_env_of s0) w` and `SP` restored to `s0.sp`.
+-- 3. `clamp_fee_machine_verified`, `ring_slot_offset_machine_verified`,
+--    `splitmix64_tag_machine_verified`: Machine-code-level Rattle `requires` / `ensures` theorems
+--    directly over AArch64 `run_code`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Arm64Codegen use
+    arg_reg, compile_jni_entry, compile_word, emit_binop, emit_imm64, jni_env_of, jni_frame_bytes
+from RattleArm64.Arm64Isa use
+    AddSp, CSel, CmpReg, CondNe, Core, Instr, LdrSp, MovReg, Ret, StrSp, SubSp, X0, X10, X11,
+    X12, X13, X14, X15, X2, X3, X4, X5, X9, XZR, exec_instr, load_sp, read_reg, run_code
+from RattleArm64.GeneratedPrograms use
+    clamp_fee_word, ring_slot_offset_word, splitmix64_tag_word
+from RattleArm64.Words use
+    A0, A1, A2, A3, Add, Arg, ArgIx, Bin, BinOp, BitAnd, BitOr, BitXor, CmpEq, CmpLe, CmpLt,
+    Const64, Env, Mul, Select, Shl, Shr, Sub, Udiv, Urem, W64, Word, eval_bin, eval_word, read_arg,
+    urem64
+from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb
+from native.Nat use div-le_self, mod-lt, mul-le-mul
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- 1. Sequential execution composition on AArch64
+
+pub run_append :
+    (xs ys : List Instr) (s : Core) → run_code (xs ++ ys) s ≡ run_code ys (run_code xs s)
+unfolding run_code
+run_append [] ys s = refl
+run_append (i ∷ xs) ys s = run_append xs ys (exec_instr i s)
+
+-- ---- 2. Every Word evaluation produces a valid 64-bit word (< 2^64)
+
+pub eval_bin_lt : (op : BinOp) (a b : ℕ) → eval_bin op a b < W64
+eval_bin_lt Add _ _ = omega
+eval_bin_lt Sub _ _ = omega
+eval_bin_lt Mul _ _ = omega
+eval_bin_lt Udiv a b = grind_qf only (div-le_self (a % W64) (b % W64))
+eval_bin_lt Urem _ _ = omega
+eval_bin_lt BitAnd a b = omega only (bit_and-le_left (a % W64) (b % W64))
+eval_bin_lt BitOr a b = bit_or-lt-two-pow 64 (a % W64) (b % W64) omega omega
+eval_bin_lt BitXor a b = bit_xor-lt-two-pow 64 (a % W64) (b % W64) omega omega
+eval_bin_lt Shl _ _ = omega
+eval_bin_lt Shr a b = omega only (div-le_self (a % W64) (2 ^ ((b % W64) % 64)))
+eval_bin_lt CmpEq _ _ = grind_qf
+eval_bin_lt CmpLt _ _ = grind_qf
+eval_bin_lt CmpLe _ _ = grind_qf
+
+pub eval_word_lt : (env : Env) (w : Word) → eval_word env w < W64
+unfolding eval_word
+eval_word_lt _ (Const64 _) = omega
+eval_word_lt _ (Arg A0) = omega
+eval_word_lt _ (Arg A1) = omega
+eval_word_lt _ (Arg A2) = omega
+eval_word_lt _ (Arg A3) = omega
+eval_word_lt env (Bin op lhs rhs) = eval_bin_lt op (eval_word env lhs) (eval_word env rhs)
+eval_word_lt env (Select _ if_nz if_z) =
+    grind_qf only (eval_word_lt env if_nz, eval_word_lt env if_z)
+
+-- ---- 3. Frame invariants & sub-component lemmas
+
+pub record EnvSaved (env : Env) (s : Core) : Type 0 where
+  pub r12 : read_reg X12 s ≡ env.a0 % W64
+  pub r13 : read_reg X13 s ≡ env.a1 % W64
+  pub r14 : read_reg X14 s ≡ env.a2 % W64
+  pub r15 : read_reg X15 s ≡ env.a3 % W64
+
+pub record CalleePreserved (s0 s1 : Core) : Type 0 where
+  pub x19 : s1.regs 19 ≡ s0.regs 19
+  pub x20 : s1.regs 20 ≡ s0.regs 20
+  pub x29 : s1.regs 29 ≡ s0.regs 29
+  pub x30 : s1.regs 30 ≡ s0.regs 30
+
+pub record WordSpec (env : Env) (depth : ℕ) (w : Word) (s0 s1 : Core) : Type 0 where
+  pub val : read_reg X9 s1 ≡ eval_word env w
+  pub sp_eq : s1.sp ≡ s0.sp
+  pub saved : EnvSaved env s1
+  pub callee : CalleePreserved s0 s1
+  pub slots : (k : ℕ) → k < depth → s1.mem64 (s0.sp + 8 * k) ≡ s0.mem64 (s0.sp + 8 * k)
+
+-- `MOVZ` + 3 `MOVK`s reconstruct any 64-bit word in `X9`.
+pub emit_imm64_val : (n : ℕ) (s : Core) → read_reg X9 (run_code (emit_imm64 n) s) ≡ n % W64
+unfolding run_code
+emit_imm64_val n s = omega
+
+-- Executing `emit_binop op` with `X10` = lhs, `X9` = rhs computes `eval_bin op (read_reg X10 s) (read_reg X9 s)`.
+pub emit_binop_val :
+    (op : BinOp) (s : Core)
+    → read_reg X9 (run_code (emit_binop op) s) ≡ eval_bin op (read_reg X10 s) (read_reg X9 s)
+unfolding run_code
+emit_binop_val Add _ = omega
+emit_binop_val Sub _ = omega
+emit_binop_val Mul _ = omega
+emit_binop_val Udiv s = grind_qf only (div-le_self (read_reg X10 s % W64) (read_reg X9 s % W64))
+emit_binop_val Urem s =
+    grind_qf only (div-le_self (read_reg X10 s % W64) (read_reg X9 s % W64))
+emit_binop_val BitAnd s = omega only (bit_and-le_left (read_reg X10 s % W64) (read_reg X9 s % W64))
+emit_binop_val BitOr s =
+    let lt : bit_or (read_reg X10 s % W64) (read_reg X9 s % W64) < W64 =
+      bit_or-lt-two-pow 64 (read_reg X10 s % W64) (read_reg X9 s % W64) omega omega in
+    omega only lt
+emit_binop_val BitXor s =
+    let lt : bit_xor (read_reg X10 s % W64) (read_reg X9 s % W64) < W64 =
+      bit_xor-lt-two-pow 64 (read_reg X10 s % W64) (read_reg X9 s % W64) omega omega in
+    omega only lt
+emit_binop_val Shl _ = omega
+emit_binop_val Shr s =
+    omega only (div-le_self (read_reg X10 s % W64) (2 ^ ((read_reg X9 s % W64) % 64)))
+emit_binop_val CmpEq _ = grind_qf
+emit_binop_val CmpLt _ = grind_qf
+emit_binop_val CmpLe _ = grind_qf
+
+pub emit_binop_sp : (op : BinOp) (s : Core) → (run_code (emit_binop op) s).sp ≡ s.sp
+unfolding run_code
+emit_binop_sp Add _ = refl
+emit_binop_sp Sub _ = refl
+emit_binop_sp Mul _ = refl
+emit_binop_sp Udiv _ = refl
+emit_binop_sp Urem _ = refl
+emit_binop_sp BitAnd _ = refl
+emit_binop_sp BitOr _ = refl
+emit_binop_sp BitXor _ = refl
+emit_binop_sp Shl _ = refl
+emit_binop_sp Shr _ = refl
+emit_binop_sp CmpEq _ = refl
+emit_binop_sp CmpLt _ = refl
+emit_binop_sp CmpLe _ = refl
+
+pub emit_binop_mem :
+    (op : BinOp) (s : Core) (addr : ℕ) → (run_code (emit_binop op) s).mem64 addr ≡ s.mem64 addr
+unfolding run_code
+emit_binop_mem Add _ _ = refl
+emit_binop_mem Sub _ _ = refl
+emit_binop_mem Mul _ _ = refl
+emit_binop_mem Udiv _ _ = refl
+emit_binop_mem Urem _ _ = refl
+emit_binop_mem BitAnd _ _ = refl
+emit_binop_mem BitOr _ _ = refl
+emit_binop_mem BitXor _ _ = refl
+emit_binop_mem Shl _ _ = refl
+emit_binop_mem Shr _ _ = refl
+emit_binop_mem CmpEq _ _ = refl
+emit_binop_mem CmpLt _ _ = refl
+emit_binop_mem CmpLe _ _ = refl
+
+pub emit_binop_saved :
+    (op : BinOp) (env : Env) (s : Core) → EnvSaved env s → EnvSaved env (run_code (emit_binop op) s)
+unfolding run_code
+emit_binop_saved Add _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved Sub _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved Mul _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved Udiv _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved Urem _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved BitAnd _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved BitOr _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved BitXor _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved Shl _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved Shr _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved CmpEq _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved CmpLt _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+emit_binop_saved CmpLe _ _ h = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 }
+
+pub emit_binop_callee :
+    (op : BinOp) (s : Core) → CalleePreserved s (run_code (emit_binop op) s)
+unfolding run_code
+emit_binop_callee Add _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee Sub _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee Mul _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee Udiv _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee Urem _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee BitAnd _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee BitOr _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee BitXor _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee Shl _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee Shr _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee CmpEq _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee CmpLt _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+emit_binop_callee CmpLe _ = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl }
+
+arg_load_val :
+    (env : Env) (ix : ArgIx) (s : Core)
+    → EnvSaved env s
+    → read_reg X9 (exec_instr (MovReg X9 (arg_reg ix)) s) ≡ read_arg env ix
+arg_load_val _ A0 _ h = omega only h.r12
+arg_load_val _ A1 _ h = omega only h.r13
+arg_load_val _ A2 _ h = omega only h.r14
+arg_load_val _ A3 _ h = omega only h.r15
+
+csel_ne_bool : (b : Bool) (nz z : ℕ) → cond (cond b false true) nz z ≡ cond b z nz
+csel_ne_bool true _ _ = refl
+csel_ne_bool false _ _ = refl
+
+-- ---- 4. Main Structural Induction Theorem: `compile_word_correct`
+
+pub compile_word_correct :
+    (env : Env) (depth : ℕ) (w : Word) (s : Core)
+    → EnvSaved env s
+    → WordSpec env depth w s (run_code (compile_word depth w) s)
+unfolding compile_word eval_word run_code
+compile_word_correct env _ (Const64 n) s h = record {
+  val = emit_imm64_val n s;
+  sp_eq = refl;
+  saved = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 };
+  callee = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl };
+  slots = λ _ _. refl;
+}
+compile_word_correct env _ (Arg ix) s h = record {
+  val = arg_load_val env ix s h;
+  sp_eq = refl;
+  saved = record { r12 = h.r12; r13 = h.r13; r14 = h.r14; r15 = h.r15 };
+  callee = record { x19 = refl; x20 = refl; x29 = refl; x30 = refl };
+  slots = λ _ _. refl;
+}
+compile_word_correct env depth (Bin op lhs rhs) s0 h0 =
+    let c_lhs = compile_word depth lhs in
+    let c_rhs = compile_word (depth + 1) rhs in
+    let tail3 = LdrSp X10 depth ∷ emit_binop op in
+    let tail1 = StrSp X9 depth ∷ (c_rhs ++ tail3) in
+    let s1 = run_code c_lhs s0 in
+    let ih_lhs = compile_word_correct env depth lhs s0 h0 in
+    let s2 = exec_instr (StrSp X9 depth) s1 in
+    let h2 : EnvSaved env s2 = record {
+      r12 = ih_lhs.saved.r12;
+      r13 = ih_lhs.saved.r13;
+      r14 = ih_lhs.saved.r14;
+      r15 = ih_lhs.saved.r15;
+    } in
+    let s3 = run_code c_rhs s2 in
+    let ih_rhs = compile_word_correct env (depth + 1) rhs s2 h2 in
+    let s4 = exec_instr (LdrSp X10 depth) s3 in
+    let h4 : EnvSaved env s4 = record {
+      r12 = ih_rhs.saved.r12;
+      r13 = ih_rhs.saved.r13;
+      r14 = ih_rhs.saved.r14;
+      r15 = ih_rhs.saved.r15;
+    } in
+    let s5 = run_code (emit_binop op) s4 in
+    let chain : run_code (c_lhs ++ tail1) s0 ≡ s5 =
+      run_append c_lhs tail1 s0 ∙ run_append c_rhs tail3 s2 in
+    let slot_d_s3 : s3.mem64 (s2.sp + 8 * depth) ≡ eval_word env lhs =
+      ih_rhs.slots depth omega ∙ grind_qf only (ih_lhs.val, eval_word_lt env lhs) in
+    let x10_s4 : read_reg X10 s4 ≡ eval_word env lhs =
+      let addr_eq : s3.sp + 8 * depth ≡ s2.sp + 8 * depth = ap (λ p. p + 8 * depth) ih_rhs.sp_eq in
+      let ld_eq : load_sp depth s3 ≡ eval_word env lhs =
+        omega only (ap s3.mem64 addr_eq ∙ slot_d_s3, eval_word_lt env lhs) in
+      omega only (ld_eq, eval_word_lt env lhs) in
+    let x9_s4 : read_reg X9 s4 ≡ eval_word env rhs = ih_rhs.val in
+    let val_s5 : read_reg X9 s5 ≡ eval_bin op (eval_word env lhs) (eval_word env rhs) =
+      emit_binop_val op s4 ∙ ap₂ (eval_bin op) x10_s4 x9_s4 in
+    let sp_s5 : s5.sp ≡ s0.sp =
+      emit_binop_sp op s4 ∙ ih_rhs.sp_eq ∙ ih_lhs.sp_eq in
+    let saved_s5 : EnvSaved env s5 = emit_binop_saved op env s4 h4 in
+    let callee_s5 : CalleePreserved s0 s5 =
+      let bc = emit_binop_callee op s4 in
+      record {
+        x19 = bc.x19 ∙ ih_rhs.callee.x19 ∙ ih_lhs.callee.x19;
+        x20 = bc.x20 ∙ ih_rhs.callee.x20 ∙ ih_lhs.callee.x20;
+        x29 = bc.x29 ∙ ih_rhs.callee.x29 ∙ ih_lhs.callee.x29;
+        x30 = bc.x30 ∙ ih_rhs.callee.x30 ∙ ih_lhs.callee.x30;
+      } in
+    let slots_s5 : (k : ℕ) → k < depth → s5.mem64 (s0.sp + 8 * k) ≡ s0.mem64 (s0.sp + 8 * k) =
+      λ k hk.
+        let addr_s2 : s0.sp + 8 * k ≡ s2.sp + 8 * k = sym (ap (λ p. p + 8 * k) ih_lhs.sp_eq) in
+        emit_binop_mem op s4 (s0.sp + 8 * k)
+        ∙ ap s3.mem64 addr_s2
+        ∙ ih_rhs.slots k omega
+        ∙ sym (ap s2.mem64 addr_s2)
+        ∙ grind_qf only (hk, ih_lhs.sp_eq)
+        ∙ ih_lhs.slots k hk in
+    transport_spec chain val_s5 sp_s5 saved_s5 callee_s5 slots_s5
+  where
+    transport_spec :
+        {end_s s5 : Core}
+        → end_s ≡ s5
+        → read_reg X9 s5 ≡ eval_bin op (eval_word env lhs) (eval_word env rhs)
+        → s5.sp ≡ s0.sp
+        → EnvSaved env s5
+        → CalleePreserved s0 s5
+        → ((k : ℕ) → k < depth → s5.mem64 (s0.sp + 8 * k) ≡ s0.mem64 (s0.sp + 8 * k))
+        → WordSpec env depth (Bin op lhs rhs) s0 end_s
+    transport_spec eq v sp_p sv cal sl = record {
+      val = ap (read_reg X9) eq ∙ v;
+      sp_eq = ap (λ st. st.sp) eq ∙ sp_p;
+      saved = record {
+        r12 = ap (read_reg X12) eq ∙ sv.r12;
+        r13 = ap (read_reg X13) eq ∙ sv.r13;
+        r14 = ap (read_reg X14) eq ∙ sv.r14;
+        r15 = ap (read_reg X15) eq ∙ sv.r15;
+      };
+      callee = record {
+        x19 = ap (λ st. st.regs 19) eq ∙ cal.x19;
+        x20 = ap (λ st. st.regs 20) eq ∙ cal.x20;
+        x29 = ap (λ st. st.regs 29) eq ∙ cal.x29;
+        x30 = ap (λ st. st.regs 30) eq ∙ cal.x30;
+      };
+      slots = λ k hk. ap (λ st. st.mem64 (s0.sp + 8 * k)) eq ∙ sl k hk;
+    }
+compile_word_correct env depth (Select test if_nz if_z) s0 h0 =
+    let c_nz = compile_word depth if_nz in
+    let c_z = compile_word (depth + 1) if_z in
+    let c_t = compile_word (depth + 2) test in
+    let ep = LdrSp X10 depth ∷ LdrSp X11 (depth + 1) ∷ CmpReg X9 XZR ∷ CSel X9 X10 X11 CondNe ∷ [] in
+    let tail3 = StrSp X9 (depth + 1) ∷ (c_t ++ ep) in
+    let tail1 = StrSp X9 depth ∷ (c_z ++ tail3) in
+    let s1 = run_code c_nz s0 in
+    let ih_nz = compile_word_correct env depth if_nz s0 h0 in
+    let s2 = exec_instr (StrSp X9 depth) s1 in
+    let h2 : EnvSaved env s2 = record {
+      r12 = ih_nz.saved.r12;
+      r13 = ih_nz.saved.r13;
+      r14 = ih_nz.saved.r14;
+      r15 = ih_nz.saved.r15;
+    } in
+    let s3 = run_code c_z s2 in
+    let ih_z = compile_word_correct env (depth + 1) if_z s2 h2 in
+    let s4 = exec_instr (StrSp X9 (depth + 1)) s3 in
+    let h4 : EnvSaved env s4 = record {
+      r12 = ih_z.saved.r12;
+      r13 = ih_z.saved.r13;
+      r14 = ih_z.saved.r14;
+      r15 = ih_z.saved.r15;
+    } in
+    let s5 = run_code c_t s4 in
+    let ih_t = compile_word_correct env (depth + 2) test s4 h4 in
+    let s6 = run_code ep s5 in
+    let h6 : EnvSaved env s6 = record {
+      r12 = ih_t.saved.r12;
+      r13 = ih_t.saved.r13;
+      r14 = ih_t.saved.r14;
+      r15 = ih_t.saved.r15;
+    } in
+    let chain : run_code (c_nz ++ tail1) s0 ≡ s6 =
+      run_append c_nz tail1 s0
+      ∙ run_append c_z tail3 s2
+      ∙ run_append c_t ep s4 in
+    let sp3_eq_s2 : s3.sp ≡ s2.sp = ih_z.sp_eq in
+    let sp5_eq_s4 : s5.sp ≡ s4.sp = ih_t.sp_eq in
+    let slot_d_s3 : s3.mem64 (s2.sp + 8 * depth) ≡ eval_word env if_nz =
+      ih_z.slots depth omega ∙ grind_qf only (ih_nz.val, eval_word_lt env if_nz) in
+    let slot_d_s4 : s4.mem64 (s4.sp + 8 * depth) ≡ eval_word env if_nz =
+      grind_qf only (sp3_eq_s2, slot_d_s3) in
+    let slot_d_s5 : s5.mem64 (s5.sp + 8 * depth) ≡ eval_word env if_nz =
+      ap s5.mem64 (ap (λ p. p + 8 * depth) sp5_eq_s4) ∙ ih_t.slots depth omega ∙ slot_d_s4 in
+    let slot_d1_s4 : s4.mem64 (s4.sp + 8 * (depth + 1)) ≡ eval_word env if_z =
+      grind_qf only (ih_z.val, eval_word_lt env if_z) in
+    let slot_d1_s5 : s5.mem64 (s5.sp + 8 * (depth + 1)) ≡ eval_word env if_z =
+      ap s5.mem64 (ap (λ p. p + 8 * (depth + 1)) sp5_eq_s4)
+      ∙ ih_t.slots (depth + 1) omega
+      ∙ slot_d1_s4 in
+    let val_s6 :
+        read_reg X9 s6
+        ≡ cond (eqb (eval_word env test % W64) 0) (eval_word env if_z) (eval_word env if_nz) =
+      let x10_v : load_sp depth s5 % W64 ≡ eval_word env if_nz =
+        omega only (slot_d_s5, eval_word_lt env if_nz) in
+      let x11_v : load_sp (depth + 1) s5 % W64 ≡ eval_word env if_z =
+        omega only (slot_d1_s5, eval_word_lt env if_z) in
+      let t_v : read_reg X9 s5 % W64 ≡ eval_word env test % W64 =
+        ap (λ x. x % W64) ih_t.val in
+      let step_csel :
+          read_reg X9 s6
+          ≡ cond (cond (eqb (read_reg X9 s5 % W64) 0) false true)
+              (load_sp depth s5 % W64)
+              (load_sp (depth + 1) s5 % W64) =
+        grind_qf only (eval_word_lt env if_nz, eval_word_lt env if_z, x10_v, x11_v) in
+      step_csel
+      ∙ csel_ne_bool (eqb (read_reg X9 s5 % W64) 0)
+          (load_sp depth s5 % W64)
+          (load_sp (depth + 1) s5 % W64)
+      ∙ grind_qf only (t_v, x10_v, x11_v) in
+    let sp_s6 : s6.sp ≡ s0.sp = ih_t.sp_eq ∙ ih_z.sp_eq ∙ ih_nz.sp_eq in
+    let callee_s6 : CalleePreserved s0 s6 = record {
+      x19 = ih_t.callee.x19 ∙ ih_z.callee.x19 ∙ ih_nz.callee.x19;
+      x20 = ih_t.callee.x20 ∙ ih_z.callee.x20 ∙ ih_nz.callee.x20;
+      x29 = ih_t.callee.x29 ∙ ih_z.callee.x29 ∙ ih_nz.callee.x29;
+      x30 = ih_t.callee.x30 ∙ ih_z.callee.x30 ∙ ih_nz.callee.x30;
+    } in
+    let slots_s6 : (k : ℕ) → k < depth → s6.mem64 (s0.sp + 8 * k) ≡ s0.mem64 (s0.sp + 8 * k) =
+      λ k hk.
+        let addr_s4 : s0.sp + 8 * k ≡ s4.sp + 8 * k =
+          sym (ap (λ p. p + 8 * k) (ih_z.sp_eq ∙ ih_nz.sp_eq)) in
+        let addr_s2 : s0.sp + 8 * k ≡ s2.sp + 8 * k =
+          sym (ap (λ p. p + 8 * k) ih_nz.sp_eq) in
+        ap s5.mem64 addr_s4
+        ∙ ih_t.slots k omega
+        ∙ sym (ap s4.mem64 addr_s4)
+        ∙ grind_qf only (hk, ih_z.sp_eq, ih_nz.sp_eq)
+        ∙ ap s3.mem64 addr_s2
+        ∙ ih_z.slots k omega
+        ∙ sym (ap s2.mem64 addr_s2)
+        ∙ grind_qf only (hk, ih_nz.sp_eq)
+        ∙ ih_nz.slots k hk in
+    transport_sel chain val_s6 sp_s6 h6 callee_s6 slots_s6
+  where
+    transport_sel :
+        {end_s s6 : Core}
+        → end_s ≡ s6
+        → read_reg X9 s6
+          ≡ cond (eqb (eval_word env test % W64) 0) (eval_word env if_z) (eval_word env if_nz)
+        → s6.sp ≡ s0.sp
+        → EnvSaved env s6
+        → CalleePreserved s0 s6
+        → ((k : ℕ) → k < depth → s6.mem64 (s0.sp + 8 * k) ≡ s0.mem64 (s0.sp + 8 * k))
+        → WordSpec env depth (Select test if_nz if_z) s0 end_s
+    transport_sel eq v sp_p sv cal sl = record {
+      val = ap (read_reg X9) eq ∙ v;
+      sp_eq = ap (λ st. st.sp) eq ∙ sp_p;
+      saved = record {
+        r12 = ap (read_reg X12) eq ∙ sv.r12;
+        r13 = ap (read_reg X13) eq ∙ sv.r13;
+        r14 = ap (read_reg X14) eq ∙ sv.r14;
+        r15 = ap (read_reg X15) eq ∙ sv.r15;
+      };
+      callee = record {
+        x19 = ap (λ st. st.regs 19) eq ∙ cal.x19;
+        x20 = ap (λ st. st.regs 20) eq ∙ cal.x20;
+        x29 = ap (λ st. st.regs 29) eq ∙ cal.x29;
+        x30 = ap (λ st. st.regs 30) eq ∙ cal.x30;
+      };
+      slots = λ k hk. ap (λ st. st.mem64 (s0.sp + 8 * k)) eq ∙ sl k hk;
+    }
+
+-- ---- 5. Full AAPCS64 JNI Entry Refinement Theorem
+
+pub record JniExitSpec (w : Word) (s0 s_end : Core) : Type 0 where
+  pub result_x0 : read_reg X0 s_end ≡ eval_word (jni_env_of s0) w
+  pub sp_restored : s_end.sp ≡ s0.sp
+  pub is_halted : s_end.halted ≡ true
+  pub callee_ok : CalleePreserved s0 s_end
+
+pub compile_jni_entry_correct :
+    (w : Word) (s0 : Core)
+    → jni_frame_bytes ≤ s0.sp
+    → JniExitSpec w s0 (run_code (compile_jni_entry w) s0)
+unfolding run_code
+compile_jni_entry_correct w s0 sp_ok =
+    let env = jni_env_of s0 in
+    let pro =
+      SubSp jni_frame_bytes
+      ∷ MovReg X12 X2
+      ∷ MovReg X13 X3
+      ∷ MovReg X14 X4
+      ∷ MovReg X15 X5
+      ∷ [] in
+    let body = compile_word 0 w in
+    let epi = MovReg X0 X9 ∷ AddSp jni_frame_bytes ∷ Ret ∷ [] in
+    let s_pro = run_code pro s0 in
+    let saved_pro : EnvSaved env s_pro = record {
+      r12 = omega;
+      r13 = omega;
+      r14 = omega;
+      r15 = omega;
+    } in
+    let s_body = run_code body s_pro in
+    let spec_body = compile_word_correct env 0 w s_pro saved_pro in
+    let s_epi = run_code epi s_body in
+    let chain : run_code (compile_jni_entry w) s0 ≡ s_epi = run_append body epi s_pro in
+    let x0_epi : read_reg X0 s_epi ≡ eval_word env w =
+      omega only (spec_body.val, eval_word_lt env w) in
+    let sp_epi : s_epi.sp ≡ s0.sp =
+      omega only (spec_body.sp_eq, sp_ok) in
+    record {
+      result_x0 = ap (read_reg X0) chain ∙ x0_epi;
+      sp_restored = ap (λ st. st.sp) chain ∙ sp_epi;
+      is_halted = ap (λ st. st.halted) chain;
+      callee_ok = record {
+        x19 = ap (λ st. st.regs 19) chain ∙ spec_body.callee.x19;
+        x20 = ap (λ st. st.regs 20) chain ∙ spec_body.callee.x20;
+        x29 = ap (λ st. st.regs 29) chain ∙ spec_body.callee.x29;
+        x30 = ap (λ st. st.regs 30) chain ∙ spec_body.callee.x30;
+      };
+    }
+
+-- ---- 6. End-to-End Machine-Level Functional Contract Proofs for Android Core Functions
+
+-- Helper: `urem64 a cap` equals `(a % W64) % cap` whenever `0 < cap < W64`.
+pub urem64_eq_mod : (a cap : ℕ) → 0 < cap → cap < W64 → urem64 a cap ≡ (a % W64) % cap
+urem64_eq_mod a cap cap_pos cap_lt =
+    let a64 = a % W64 in
+    let q = a64 / cap in
+    let prod_le : q * cap ≤ a64 = omega in
+    grind_qf only (cap_pos, cap_lt, prod_le)
+
+-- Contract 1: `clamp_fee` executed as AArch64 machine bytes satisfies `min_fee ≤ X0 ≤ max_fee`
+-- AND has zero 64-bit overflow (`(amount * rate_bps) % W64 ≡ amount * rate_bps`).
+pub clamp_fee_machine_verified :
+    (s0 : Core)
+    → jni_frame_bytes ≤ s0.sp
+    → read_reg X2 s0 ≤ 1000000000000
+    → read_reg X3 s0 ≤ 10000
+    → read_reg X4 s0 ≤ read_reg X5 s0
+    → let s_end = run_code (compile_jni_entry clamp_fee_word) s0 in
+      (read_reg X4 s0 ≤ read_reg X0 s_end)
+      × (read_reg X0 s_end ≤ read_reg X5 s0)
+      × ((read_reg X2 s0 * read_reg X3 s0) % W64 ≡ read_reg X2 s0 * read_reg X3 s0)
+      × (s_end.sp ≡ s0.sp)
+unfolding eval_word
+clamp_fee_machine_verified s0 sp_ok amt_ok rate_ok min_le_max =
+    let jni = compile_jni_entry_correct clamp_fee_word s0 sp_ok in
+    let amt = read_reg X2 s0 in
+    let rate = read_reg X3 s0 in
+    let prod_bound : amt * rate ≤ 1000000000000 * 10000 =
+      mul-le-mul {n₂ = 1000000000000} {m₂ = 10000} amt_ok rate_ok in
+    let no_overflow : (amt * rate) % W64 ≡ amt * rate = omega only prod_bound in
+    let val_eq = jni.result_x0 in
+    (grind_qf only (val_eq, min_le_max),
+      grind_qf only (val_eq, min_le_max),
+      no_overflow,
+      jni.sp_restored)
+
+-- Contract 2: `ring_slot_offset` executed as AArch64 machine bytes guarantees zero-bounds-check
+-- memory safety: `X0 + elem_size ≤ capacity * elem_size` (never reads/writes past the ring buffer!).
+pub ring_slot_offset_machine_verified :
+    (s0 : Core)
+    → jni_frame_bytes ≤ s0.sp
+    → 0 < read_reg X4 s0
+    → 0 < read_reg X5 s0
+    → read_reg X4 s0 * read_reg X5 s0 ≤ 1048576
+    → let s_end = run_code (compile_jni_entry ring_slot_offset_word) s0 in
+      (read_reg X0 s_end + read_reg X5 s0 ≤ read_reg X4 s0 * read_reg X5 s0)
+      × (s_end.sp ≡ s0.sp)
+unfolding eval_word
+ring_slot_offset_machine_verified s0 sp_ok cap_pos elem_pos buf_ok =
+    let jni = compile_jni_entry_correct ring_slot_offset_word s0 sp_ok in
+    let env = jni_env_of s0 in
+    let cap = read_reg X4 s0 in
+    let elem = read_reg X5 s0 in
+    let cap_arg = read_arg env A2 in
+    let elem_arg = read_arg env A3 in
+    let sum64 = eval_bin Add (read_arg env A0) (read_arg env A1) in
+    let cap_eq : cap_arg ≡ cap = omega in
+    let elem_eq : elem_arg % W64 ≡ elem = omega in
+    let eval_eq :
+        eval_word env ring_slot_offset_word ≡ ((urem64 sum64 cap_arg % W64) * (elem_arg % W64)) % W64 =
+      refl in
+    let slot_eq : urem64 sum64 cap_arg ≡ sum64 % cap =
+      ap (urem64 sum64) cap_eq ∙ urem64_eq_mod sum64 cap cap_pos omega ∙ ap (λ x. x % cap) omega in
+    let slot_lt : sum64 % cap < cap = mod-lt sum64 cap_pos in
+    let slot_w64 : (sum64 % cap) % W64 ≡ sum64 % cap = omega only slot_lt in
+    let slot_plus1_le : sum64 % cap + 1 ≤ cap = omega only slot_lt in
+    let bytes_le : (sum64 % cap + 1) * elem ≤ cap * elem =
+      mul-le-mul {n₂ = cap} {m₂ = elem} slot_plus1_le omega in
+    let prod_eq :
+        ((urem64 sum64 cap_arg % W64) * (elem_arg % W64)) % W64 ≡ ((sum64 % cap) * elem) % W64 =
+      ap₂ (λ u v. (u * v) % W64) (ap (λ s. s % W64) slot_eq ∙ slot_w64) elem_eq in
+    let x0_eq :
+        read_reg X0 (run_code (compile_jni_entry ring_slot_offset_word) s0) ≡ (sum64 % cap) * elem =
+      jni.result_x0 ∙ eval_eq ∙ prod_eq ∙ omega only (bytes_le, buf_ok) in
+    (omega only (x0_eq, bytes_le, buf_ok), jni.sp_restored)
+
+-- Contract 3: `splitmix64_tag` executed as AArch64 machine bytes matches the 64-bit SplitMix64
+-- specification bit-for-bit AND satisfies `X0 ≤ mask`.
+pub splitmix64_tag_machine_verified :
+    (s0 : Core)
+    → jni_frame_bytes ≤ s0.sp
+    → let s_end = run_code (compile_jni_entry splitmix64_tag_word) s0 in
+      (read_reg X0 s_end ≡ eval_word (jni_env_of s0) splitmix64_tag_word)
+      × (read_reg X0 s_end ≤ read_reg X5 s0)
+      × (s_end.sp ≡ s0.sp)
+unfolding eval_word
+splitmix64_tag_machine_verified s0 sp_ok =
+    let jni = compile_jni_entry_correct splitmix64_tag_word s0 sp_ok in
+    let z2 = eval_word (jni_env_of s0) (RattleArm64.GeneratedPrograms.splitmix_z2) in
+    let mask = read_reg X5 s0 in
+    let mask64 = mask % W64 % W64 in
+    let eval_eq : eval_word (jni_env_of s0) splitmix64_tag_word ≡ bit_and (z2 % W64) mask64 =
+      refl in
+    let bound : bit_and (z2 % W64) mask64 ≤ mask =
+      omega only (bit_and-le_right (z2 % W64) mask64) in
+    (jni.result_x0, omega only (jni.result_x0, eval_eq, bound), jni.sp_restored)

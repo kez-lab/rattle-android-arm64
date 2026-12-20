@@ -1,0 +1,92 @@
+-- Verified Rattle `Words` -> AAPCS64 JNI Code Generator.
+--
+-- AAPCS64 JNI convention for `static external fun f(a0: Long, a1: Long, a2: Long, a3: Long): Long`:
+--   X0 = JNIEnv*
+--   X1 = jclass
+--   X2 = a0, X3 = a1, X4 = a2, X5 = a3
+--   Return register = X0
+--   Caller-saved scratch registers used: X9 (acc), X10 (lhs/tmp), X11 (tmp2), X12..X15 (saved args).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌
+from RattleArm64.Arm64Isa use
+    AddReg, AddSp, AndReg, CSel, CSet, CmpReg, CondEq, CondLo, CondLs, CondNe, Core,
+    EorReg, Hw0, Hw1, Hw2, Hw3, Instr, LdrSp, LslReg, LsrReg, MovReg, Movk, Movz, MsubReg, MulReg,
+    OrrReg, Reg, Ret, StrSp, SubReg, SubSp, UdivReg, X0, X10, X11, X12, X13, X14, X15, X2, X3, X4,
+    X5, X9, XZR, read_reg
+from RattleArm64.Words use
+    A0, A1, A2, A3, Add, Arg, ArgIx, Bin, BinOp, BitAnd, BitOr, BitXor, CmpEq, CmpLe, CmpLt,
+    Const64, Env, Mul, Select, Shl, Shr, Sub, Udiv, Urem, W64, Word
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Materialize any 64-bit constant into `X9` via `MOVZ` + three `MOVK`s.
+abbrev pub emit_imm64 : ℕ → List Instr
+emit_imm64 n =
+    let w = n % W64 in
+    Movz X9 (w % 65536) Hw0
+    ∷ Movk X9 ((w / 65536) % 65536) Hw1
+    ∷ Movk X9 ((w / 4294967296) % 65536) Hw2
+    ∷ Movk X9 ((w / 281474976710656) % 65536) Hw3
+    ∷ []
+
+abbrev pub arg_reg : ArgIx → Reg
+arg_reg A0 = X12
+arg_reg A1 = X13
+arg_reg A2 = X14
+arg_reg A3 = X15
+
+-- Expects `X10` = lhs, `X9` = rhs; places `eval_bin op lhs rhs` into `X9`.
+abbrev pub emit_binop : BinOp → List Instr
+emit_binop Add = AddReg X9 X10 X9 ∷ []
+emit_binop Sub = SubReg X9 X10 X9 ∷ []
+emit_binop Mul = MulReg X9 X10 X9 ∷ []
+emit_binop Udiv = UdivReg X9 X10 X9 ∷ []
+emit_binop Urem = UdivReg X11 X10 X9 ∷ MsubReg X9 X11 X9 X10 ∷ []
+emit_binop BitAnd = AndReg X9 X10 X9 ∷ []
+emit_binop BitOr = OrrReg X9 X10 X9 ∷ []
+emit_binop BitXor = EorReg X9 X10 X9 ∷ []
+emit_binop Shl = LslReg X9 X10 X9 ∷ []
+emit_binop Shr = LsrReg X9 X10 X9 ∷ []
+emit_binop CmpEq = CmpReg X10 X9 ∷ CSet X9 CondEq ∷ []
+emit_binop CmpLt = CmpReg X10 X9 ∷ CSet X9 CondLo ∷ []
+emit_binop CmpLe = CmpReg X10 X9 ∷ CSet X9 CondLs ∷ []
+
+-- Compiles `w` into AArch64 instructions leaving its value in `X9`, using stack slots `≥ depth`.
+unfoldable pub compile_word : ℕ → Word → List Instr
+compile_word _ (Const64 n) = emit_imm64 n
+compile_word _ (Arg ix) = MovReg X9 (arg_reg ix) ∷ []
+compile_word depth (Bin op lhs rhs) =
+    compile_word depth lhs
+    ++ (StrSp X9 depth
+      ∷ (compile_word (depth + 1) rhs ++ (LdrSp X10 depth ∷ emit_binop op)))
+compile_word depth (Select test if_nz if_z) =
+    compile_word depth if_nz
+    ++ (StrSp X9 depth
+      ∷ (compile_word (depth + 1) if_z
+        ++ (StrSp X9 (depth + 1)
+          ∷ (compile_word (depth + 2) test
+            ++ (LdrSp X10 depth
+              ∷ LdrSp X11 (depth + 1)
+              ∷ CmpReg X9 XZR
+              ∷ CSel X9 X10 X11 CondNe
+              ∷ [])))))
+
+abbrev pub jni_frame_bytes : ℕ
+jni_frame_bytes = 256
+
+-- Full AAPCS64 JNI entry point (`Java_com_rattle_androidpoc_RattleBridge_*`).
+abbrev pub compile_jni_entry : Word → List Instr
+compile_jni_entry body =
+    SubSp jni_frame_bytes
+    ∷ MovReg X12 X2
+    ∷ MovReg X13 X3
+    ∷ MovReg X14 X4
+    ∷ MovReg X15 X5
+    ∷ (compile_word 0 body ++ (MovReg X0 X9 ∷ AddSp jni_frame_bytes ∷ Ret ∷ []))
+
+abbrev pub jni_env_of : Core → Env
+jni_env_of s = record {
+  a0 = read_reg X2 s;
+  a1 = read_reg X3 s;
+  a2 = read_reg X4 s;
+  a3 = read_reg X5 s;
+}

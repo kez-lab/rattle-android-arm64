@@ -1,0 +1,37 @@
+-- Lowered `Word` IR definitions for `rattle-src/android_core.rt`
+-- (generated deterministically by `tools/rattlec_arm64.py` from `android_core.rt`).
+
+from RattleArm64.Words use
+    A0, A1, A2, A3, Add, Arg, Bin, BitAnd, BitXor, CmpLt, Const64, Mul, Select, Shr, Udiv, Urem,
+    Word
+
+-- 1. `clamp_fee(amount, rate_bps, min_fee, max_fee)`
+abbrev pub clamp_fee_raw : Word
+clamp_fee_raw = Bin Udiv (Bin Mul (Arg A0) (Arg A1)) (Const64 10000)
+
+abbrev pub clamp_fee_low : Word
+clamp_fee_low = Select (Bin CmpLt clamp_fee_raw (Arg A2)) (Arg A2) clamp_fee_raw
+
+abbrev pub clamp_fee_word : Word
+clamp_fee_word = Select (Bin CmpLt (Arg A3) clamp_fee_low) (Arg A3) clamp_fee_low
+
+-- 2. `ring_slot_offset(head, step, capacity, elem_size)`
+abbrev pub ring_slot_offset_word : Word
+ring_slot_offset_word =
+    Bin Mul (Bin Urem (Bin Add (Arg A0) (Arg A1)) (Arg A2)) (Arg A3)
+
+-- 3. `splitmix64_tag(payload, nonce, domain_sep, mask)`
+abbrev pub splitmix_z0 : Word
+splitmix_z0 = Bin BitXor (Bin Add (Arg A0) (Const64 11400714819323198485)) (Arg A1)
+
+abbrev pub splitmix_z1 : Word
+splitmix_z1 =
+    Bin Mul (Bin BitXor splitmix_z0 (Bin Shr splitmix_z0 (Const64 30)))
+      (Const64 13787848793156543929)
+
+abbrev pub splitmix_z2 : Word
+splitmix_z2 =
+    Bin BitXor (Bin BitXor splitmix_z1 (Bin Shr splitmix_z1 (Const64 27))) (Arg A2)
+
+abbrev pub splitmix64_tag_word : Word
+splitmix64_tag_word = Bin BitAnd splitmix_z2 (Arg A3)

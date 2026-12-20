@@ -1,0 +1,16 @@
+# Upstream Anthropic Rattle / AnTT sparse checkout (fetched via ./tools/bootstrap_antt.sh)
+/rattle-upstream/
+
+# Generated assembly, shared libraries, APKs, and transient debug keystores
+/build/
+
+# AnTT & Python caches
+.antt-cache/
+*.antt-cache
+__pycache__/
+*.py[cod]
+
+# OS / Editor metadata
+.DS_Store
+.idea/
+.vscode/

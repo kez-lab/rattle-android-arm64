@@ -1,0 +1,35 @@
+// Copyright 2026 Rattle-Android PoC
+// Authentic Rattle surface source lowered to verified AArch64 JNI machine code.
+
+#[total]
+#[never_panics]
+pub fn clamp_fee(amount: u64, rate_bps: u64, min_fee: u64, max_fee: u64) -> u64
+    requires { (amount <= 1000000000000) * (rate_bps <= 10000) * (min_fee <= max_fee) * (max_fee < 18446744073709551616) }
+    ensures { (min_fee <= result) * (result <= max_fee) }
+{
+    let raw_fee = (amount * rate_bps) / 10000;
+    let at_least_min = if raw_fee < min_fee { min_fee } else { raw_fee };
+    if max_fee < at_least_min { max_fee } else { at_least_min }
+}
+
+#[total]
+#[never_panics]
+pub fn ring_slot_offset(head: u64, step: u64, capacity: u64, elem_size: u64) -> u64
+    requires { (0 < capacity) * (capacity < 18446744073709551616) * (0 < elem_size) * (capacity * elem_size <= 1048576) }
+    ensures { result + elem_size <= capacity * elem_size }
+{
+    let slot = (head + step) % capacity;
+    slot * elem_size
+}
+
+#[total]
+#[never_panics]
+pub fn splitmix64_tag(payload: u64, nonce: u64, domain_sep: u64, mask: u64) -> u64
+    requires { mask < 18446744073709551616 }
+    ensures { result <= mask }
+{
+    let z0 = (payload + 11400714819323198485) ^ nonce;
+    let z1 = (z0 ^ (z0 >> 30)) * 13787848793156543929;
+    let z2 = (z1 ^ (z1 >> 27)) ^ domain_sep;
+    z2 & mask
+}
